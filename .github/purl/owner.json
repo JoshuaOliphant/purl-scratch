@@ -1,0 +1,25 @@
+{
+  "origin": "https://mcp-hackmas-agent-zpmv.sprites.app",
+  "keys": [
+    {
+      "id": "YSB0aHJvd2F3YXkga2V5IGZvciB0cmlhbHM",
+      "x": "HWoffroJR3yIgBOnfRi4HLGTQ7zBUEkVFQYRmnIOrTU",
+      "y": "MBf43jXcD2bqkKnlbY3M8uu64ODVn21PFJPkWQLPTu0"
+    }
+  ],
+  "checks": [
+    "Repo checks"
+  ],
+  "words": [
+    "plugin/skills/.+\\.md",
+    "plugin/NOTICE",
+    "plugin/CHANGELOG\\.md"
+  ],
+  "fresh": [
+    "plugin/NOTICE"
+  ],
+  "lines": {
+    "plugin/pile.toml": "pin = \"[0-9a-f]{40}\"",
+    "plugin/.claude-plugin/plugin.json": " *\"version\": \"[0-9]+\\.[0-9]+\\.[0-9]+\",?"
+  }
+}
