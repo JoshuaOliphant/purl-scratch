@@ -6,7 +6,7 @@ repo = "mattpocock/skills"
 role = "input"
 license = "MIT"
 copyright = "Copyright (c) 2026 Matt Pocock"
-pin = "7dd7987c1ed67ba8703b93955830fc755546ec21"
+pin = "688f28b1fffc493a91d0d92f4a41ec1a8a853194"
 
 [source.feeds]
 "skills/engineering/implement" = ["ship-it"]
