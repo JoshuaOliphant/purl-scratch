@@ -40,6 +40,8 @@ export interface Means {
   repo: string;
   token: string;
   rules: Rules;
+  /** The commit of main that the rules, and this code, were read from. */
+  rulesAt: string;
   now: () => number;
   /** How long to wait between two looks at the checks, in milliseconds. */
   pause: number;
@@ -72,7 +74,7 @@ const frontmatter = (text: string) =>
     : "";
 
 export async function merge(number: number, means: Means): Promise<string> {
-  const { api, repo, token, rules, now, pause } = means;
+  const { api, repo, token, rules, rulesAt, now, pause } = means;
   const ask = (method: string, url: string, body?: object) =>
     fetch(url, {
       method,
@@ -144,6 +146,8 @@ export async function merge(number: number, means: Means): Promise<string> {
     if (past.length >= 100) throw new No("too much has happened to it to read all of it");
     if (past.some(({ event }) => event === "closed")) throw new No("it was closed before");
     if ((await mainNow(base.ref)) !== tap.base) throw new No("main has moved since the tap");
+    // Main can move between reading the rules and here, and take back a key or a path on the way.
+    if (tap.base !== rulesAt) throw new No("the rules were read from another main than the tap's");
     return tap;
   };
 
@@ -216,8 +220,11 @@ export async function merge(number: number, means: Means): Promise<string> {
     const variables = { input: { repositoryId, refUpdates: [main] } };
     const wrong = await ask("POST", `${api}/graphql`, { query: MOVE, variables })
       .then(async (response) => {
-        const { errors } = (await response.json()) as { errors?: { message: string }[] };
-        return errors?.[0]?.message ?? (response.ok ? undefined : `status ${response.status}`);
+        const { data, errors } = (await response.json()) as {
+          data?: { updateRefs?: object | null };
+          errors?: { message: string }[];
+        };
+        return data?.updateRefs ? undefined : (errors?.[0]?.message ?? `status ${response.status}`);
       })
       .catch(String);
     if (wrong === undefined) return;
@@ -273,6 +280,7 @@ export async function fromWorkflow(
     repo: env.GITHUB_REPOSITORY ?? "",
     token: env.GITHUB_TOKEN ?? "",
     rules: (await read(new URL("owner.json", folder))) as Rules,
+    rulesAt: env.RULES_AT ?? "",
     now: Date.now,
     pause,
   };
