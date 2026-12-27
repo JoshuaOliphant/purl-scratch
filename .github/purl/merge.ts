@@ -1,7 +1,7 @@
-// What the watched repo runs when the agent opens a pull request there: it merges the one commit that
-// the owner's passkey signed, or closes the pull request and says why. It runs from main's own copy,
-// with GitHub's token, and never runs or checks out anything from the pull request. The agent can't
-// merge, and this trusts nothing it says: whatever counts is signed, or read from GitHub.
+// What the watched repo runs once its checks start on the agent's pull request: it merges the one
+// commit that the owner's passkey signed, or closes the pull request and says why. It runs from main's
+// own copy, with GitHub's token, and never runs or checks out anything from the pull request. The agent
+// can't merge, and this trusts nothing it says: whatever counts is signed, or read from GitHub.
 
 import { readFile } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -137,6 +137,9 @@ export async function merge(number: number, means: Means): Promise<string> {
     const from = encodeURIComponent(`${repo.split("/")[0]}:${own}`);
     const all = await call<Pull[]>("GET", `/pulls?state=all&head=${from}`);
     if (all.some((other) => other.number !== number)) throw new No("its tap was used before");
+    // Closing it takes the tap back, and opening it again starts the checks and this once more.
+    const past = await call<{ event: string }[]>("GET", `/issues/${number}/events?per_page=100`);
+    if (past.some(({ event }) => event === "closed")) throw new No("it was closed before");
     if ((await mainNow(base.ref)) !== tap.base) throw new No("main has moved since the tap");
     return tap;
   };
@@ -244,17 +247,42 @@ export async function merge(number: number, means: Means): Promise<string> {
 }
 
 /** Runs it with what GitHub gives a workflow. `folder` is where main keeps the owner's rules. */
-export async function fromWorkflow(env: NodeJS.ProcessEnv, folder: URL): Promise<string> {
+export async function fromWorkflow(
+  env: NodeJS.ProcessEnv,
+  folder: URL,
+  pause = 10_000,
+): Promise<string> {
   const read = async (file: string | URL) => JSON.parse(await readFile(file, "utf8"));
-  const event = (await read(env.GITHUB_EVENT_PATH ?? "")) as { pull_request: { number: number } };
-  return merge(event.pull_request.number, {
+  const { workflow_run: started } = (await read(env.GITHUB_EVENT_PATH ?? "")) as {
+    workflow_run: { head_branch: string };
+  };
+  const means = {
     api: env.GITHUB_API_URL ?? "",
     repo: env.GITHUB_REPOSITORY ?? "",
     token: env.GITHUB_TOKEN ?? "",
     rules: (await read(new URL("owner.json", folder))) as Rules,
     now: Date.now,
-    pause: 10_000,
-  });
+    pause,
+  };
+  const from = encodeURIComponent(`${means.repo.split("/")[0]}:${started.head_branch}`);
+  // Only says which one to look at. Everything about it is checked, a second one from there too.
+  const find = async () => {
+    const response = await fetch(`${means.api}/repos/${means.repo}/pulls?state=open&head=${from}`, {
+      headers: {
+        accept: "application/vnd.github+json",
+        authorization: `Bearer ${means.token}`,
+      },
+      redirect: "error",
+      signal: AbortSignal.timeout(MINUTE),
+    });
+    return response.ok ? ((await response.json()) as Pull[])[0] : undefined;
+  };
+  for (let looks = 0; looks < 4; looks++) {
+    const found = await find();
+    if (found) return merge(found.number, means);
+    await sleep(pause);
+  }
+  return "not merged: no open pull request comes from that branch";
 }
 
 /* node:coverage ignore next 5 */
