@@ -3,10 +3,12 @@
 # checks out nothing from it.
 name: Purl Request
 
+# It starts when the repo's checks do. `CI` is the name of the workflow that runs them on a pull
+# request. A pull_request_target trigger would start sooner, but GitHub blocks that one in public repos.
 on:
-  pull_request_target:
-    types: [opened]
-    branches: [main]
+  workflow_run:
+    workflows: [CI]
+    types: [requested]
 
 permissions: {}
 
@@ -14,8 +16,9 @@ jobs:
   merge:
     name: Merge what the owner signed
     if: >-
-      startsWith(github.event.pull_request.head.ref, 'purl/') &&
-      github.event.pull_request.head.repo.full_name == github.repository
+      github.event.workflow_run.event == 'pull_request' &&
+      startsWith(github.event.workflow_run.head_branch, 'purl/') &&
+      github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -30,6 +33,7 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: 24
-      - run: node .github/purl/merge.ts
+      # It says which main it read, because main can move once it has.
+      - run: RULES_AT="$(git rev-parse HEAD)" node .github/purl/merge.ts
         env:
           GITHUB_TOKEN: ${{ github.token }}

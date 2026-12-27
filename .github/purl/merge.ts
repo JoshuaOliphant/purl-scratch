@@ -1,7 +1,7 @@
-// What the watched repo runs when the agent opens a pull request there: it merges the one commit that
-// the owner's passkey signed, or closes the pull request and says why. It runs from main's own copy,
-// with GitHub's token, and never runs or checks out anything from the pull request. The agent can't
-// merge, and this trusts nothing it says: whatever counts is signed, or read from GitHub.
+// What the watched repo runs once its checks start on the agent's pull request: it merges the one
+// commit that the owner's passkey signed, or closes the pull request and says why. It runs from main's
+// own copy, with GitHub's token, and never runs or checks out anything from the pull request. The agent
+// can't merge, and this trusts nothing it says: whatever counts is signed, or read from GitHub.
 
 import { readFile } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -40,6 +40,8 @@ export interface Means {
   repo: string;
   token: string;
   rules: Rules;
+  /** The commit of main that the rules, and this code, were read from. */
+  rulesAt: string;
   now: () => number;
   /** How long to wait between two looks at the checks, in milliseconds. */
   pause: number;
@@ -48,6 +50,9 @@ export interface Means {
 const MINUTE = 60_000;
 const TAP_LASTS = 30 * MINUTE;
 const CHECKS_TAKE = 20 * MINUTE;
+/** The one call that moves a branch only from the commit it's thought to be at. */
+const MOVE =
+  "mutation ($input: UpdateRefsInput!) { updateRefs(input: $input) { clientMutationId } }";
 
 /** A reason to say no, in words that hold nothing a stranger wrote. */
 class No extends Error {}
@@ -69,28 +74,27 @@ const frontmatter = (text: string) =>
     : "";
 
 export async function merge(number: number, means: Means): Promise<string> {
-  const { api, repo, token, rules, now, pause } = means;
+  const { api, repo, token, rules, rulesAt, now, pause } = means;
+  const ask = (method: string, url: string, body?: object) =>
+    fetch(url, {
+      method,
+      headers: {
+        accept: "application/vnd.github+json",
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+      },
+      ...(body && { body: JSON.stringify(body) }),
+      redirect: "error",
+      signal: AbortSignal.timeout(MINUTE),
+    });
   const call = async <T>(method: string, path: string, body?: object): Promise<T> => {
-    const ask = () =>
-      fetch(`${api}/repos/${repo}${path}`, {
-        method,
-        headers: {
-          accept: "application/vnd.github+json",
-          authorization: `Bearer ${token}`,
-          "content-type": "application/json",
-        },
-        ...(body && { body: JSON.stringify(body) }),
-        redirect: "error",
-        signal: AbortSignal.timeout(MINUTE),
-      });
-    let response = await ask();
+    const url = `${api}/repos/${repo}${path}`;
+    let response = await ask(method, url, body);
     // Reading again is safe, and a merge that waited minutes for checks shouldn't fall to one hiccup.
     for (let tries = 1; method === "GET" && response.status >= 500 && tries < 4; tries++) {
       await sleep(pause);
-      response = await ask();
+      response = await ask(method, url, body);
     }
-    if (method === "PATCH" && response.status === 422)
-      throw new No("GitHub wouldn't move main to it");
     if (!response.ok) throw new Error(`GitHub answered ${response.status} to ${method} ${path}`);
     return (response.status === 204 ? undefined : await response.json()) as T;
   };
@@ -137,7 +141,13 @@ export async function merge(number: number, means: Means): Promise<string> {
     const from = encodeURIComponent(`${repo.split("/")[0]}:${own}`);
     const all = await call<Pull[]>("GET", `/pulls?state=all&head=${from}`);
     if (all.some((other) => other.number !== number)) throw new No("its tap was used before");
+    // Closing it takes the tap back, and opening it again starts the checks and this once more.
+    const past = await call<{ event: string }[]>("GET", `/issues/${number}/events?per_page=100`);
+    if (past.length >= 100) throw new No("too much has happened to it to read all of it");
+    if (past.some(({ event }) => event === "closed")) throw new No("it was closed before");
     if ((await mainNow(base.ref)) !== tap.base) throw new No("main has moved since the tap");
+    // Main can move between reading the rules and here, and take back a key or a path on the way.
+    if (tap.base !== rulesAt) throw new No("the rules were read from another main than the tap's");
     return tap;
   };
 
@@ -165,11 +175,9 @@ export async function merge(number: number, means: Means): Promise<string> {
         throw new No("it changes a file it may not");
       } else if (frontmatter(before) !== frontmatter(after)) {
         throw new No("it changes a skill's frontmatter");
-      } else {
-        const known = new Set(commands(before));
-        if (commands(after).some((line) => !known.has(line))) {
-          throw new No("it adds a command that would run by itself");
-        }
+      } else if (commands(before).length || commands(after).length) {
+        // Words around a command can wake it or run it twice, so the owner edits such a file by hand.
+        throw new No("it changes a file with a command that would run by itself");
       }
     }
   };
@@ -201,18 +209,32 @@ export async function merge(number: number, means: Means): Promise<string> {
     }
   };
 
-  /** Moves main to the commit itself, so that what lands is what was signed, to the letter. */
-  const land = async ({ head }: { head: string }): Promise<void> => {
-    const move = () => call("PATCH", "/git/refs/heads/main", { sha: head, force: false });
-    try {
-      await move();
-    } catch (error) {
-      if (error instanceof No) throw error;
-      // The answer can be lost when the move wasn't.
+  /**
+   * Moves main to the commit itself, so that what lands is what was signed, to the letter. GitHub does
+   * it only if main is still at the commit the owner saw. It's asked once: after an answer that got
+   * lost, the owner may have taken the tap back.
+   */
+  const land = async ({ head, base }: { head: string; base: string }): Promise<void> => {
+    const { node_id: repositoryId } = await call<{ node_id: string }>("GET", "");
+    const main = { name: "refs/heads/main", beforeOid: base, afterOid: head, force: false };
+    const variables = { input: { repositoryId, refUpdates: [main] } };
+    const wrong = await ask("POST", `${api}/graphql`, { query: MOVE, variables })
+      .then(async (response) => {
+        const { data, errors } = (await response.json()) as {
+          data?: { updateRefs?: object | null };
+          errors?: { message: string }[];
+        };
+        return data?.updateRefs ? undefined : (errors?.[0]?.message ?? `status ${response.status}`);
+      })
+      .catch(String);
+    if (wrong === undefined) return;
+    console.error(`GitHub on moving main: ${wrong}`);
+    for (let looks = 0; looks < 3; looks++) {
       await sleep(pause);
       const { status } = await call<{ status: string }>("GET", `/compare/${head}...main`);
-      if (status !== "identical" && status !== "ahead") await move();
+      if (status === "identical" || status === "ahead") return;
     }
+    throw new No("GitHub didn't move main to it");
   };
 
   try {
@@ -244,17 +266,43 @@ export async function merge(number: number, means: Means): Promise<string> {
 }
 
 /** Runs it with what GitHub gives a workflow. `folder` is where main keeps the owner's rules. */
-export async function fromWorkflow(env: NodeJS.ProcessEnv, folder: URL): Promise<string> {
+export async function fromWorkflow(
+  env: NodeJS.ProcessEnv,
+  folder: URL,
+  pause = 10_000,
+): Promise<string> {
   const read = async (file: string | URL) => JSON.parse(await readFile(file, "utf8"));
-  const event = (await read(env.GITHUB_EVENT_PATH ?? "")) as { pull_request: { number: number } };
-  return merge(event.pull_request.number, {
+  const { workflow_run: started } = (await read(env.GITHUB_EVENT_PATH ?? "")) as {
+    workflow_run: { head_branch: string };
+  };
+  const means = {
     api: env.GITHUB_API_URL ?? "",
     repo: env.GITHUB_REPOSITORY ?? "",
     token: env.GITHUB_TOKEN ?? "",
     rules: (await read(new URL("owner.json", folder))) as Rules,
+    rulesAt: env.RULES_AT ?? "",
     now: Date.now,
-    pause: 10_000,
-  });
+    pause,
+  };
+  const from = encodeURIComponent(`${means.repo.split("/")[0]}:${started.head_branch}`);
+  // Only says which one to look at. Everything about it is checked, a second one from there too.
+  const find = async () => {
+    const response = await fetch(`${means.api}/repos/${means.repo}/pulls?state=open&head=${from}`, {
+      headers: {
+        accept: "application/vnd.github+json",
+        authorization: `Bearer ${means.token}`,
+      },
+      redirect: "error",
+      signal: AbortSignal.timeout(MINUTE),
+    });
+    return response.ok ? ((await response.json()) as Pull[])[0] : undefined;
+  };
+  for (let looks = 0; looks < 4; looks++) {
+    const found = await find();
+    if (found) return merge(found.number, means);
+    await sleep(pause);
+  }
+  return "not merged: no open pull request comes from that branch";
 }
 
 /* node:coverage ignore next 5 */
