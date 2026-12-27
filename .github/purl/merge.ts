@@ -48,6 +48,9 @@ export interface Means {
 const MINUTE = 60_000;
 const TAP_LASTS = 30 * MINUTE;
 const CHECKS_TAKE = 20 * MINUTE;
+/** The one call that moves a branch only from the commit it's thought to be at. */
+const MOVE =
+  "mutation ($input: UpdateRefsInput!) { updateRefs(input: $input) { clientMutationId } }";
 
 /** A reason to say no, in words that hold nothing a stranger wrote. */
 class No extends Error {}
@@ -70,27 +73,26 @@ const frontmatter = (text: string) =>
 
 export async function merge(number: number, means: Means): Promise<string> {
   const { api, repo, token, rules, now, pause } = means;
+  const ask = (method: string, url: string, body?: object) =>
+    fetch(url, {
+      method,
+      headers: {
+        accept: "application/vnd.github+json",
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+      },
+      ...(body && { body: JSON.stringify(body) }),
+      redirect: "error",
+      signal: AbortSignal.timeout(MINUTE),
+    });
   const call = async <T>(method: string, path: string, body?: object): Promise<T> => {
-    const ask = () =>
-      fetch(`${api}/repos/${repo}${path}`, {
-        method,
-        headers: {
-          accept: "application/vnd.github+json",
-          authorization: `Bearer ${token}`,
-          "content-type": "application/json",
-        },
-        ...(body && { body: JSON.stringify(body) }),
-        redirect: "error",
-        signal: AbortSignal.timeout(MINUTE),
-      });
-    let response = await ask();
+    const url = `${api}/repos/${repo}${path}`;
+    let response = await ask(method, url, body);
     // Reading again is safe, and a merge that waited minutes for checks shouldn't fall to one hiccup.
     for (let tries = 1; method === "GET" && response.status >= 500 && tries < 4; tries++) {
       await sleep(pause);
-      response = await ask();
+      response = await ask(method, url, body);
     }
-    if (method === "PATCH" && response.status === 422)
-      throw new No("GitHub wouldn't move main to it");
     if (!response.ok) throw new Error(`GitHub answered ${response.status} to ${method} ${path}`);
     return (response.status === 204 ? undefined : await response.json()) as T;
   };
@@ -139,6 +141,7 @@ export async function merge(number: number, means: Means): Promise<string> {
     if (all.some((other) => other.number !== number)) throw new No("its tap was used before");
     // Closing it takes the tap back, and opening it again starts the checks and this once more.
     const past = await call<{ event: string }[]>("GET", `/issues/${number}/events?per_page=100`);
+    if (past.length >= 100) throw new No("too much has happened to it to read all of it");
     if (past.some(({ event }) => event === "closed")) throw new No("it was closed before");
     if ((await mainNow(base.ref)) !== tap.base) throw new No("main has moved since the tap");
     return tap;
@@ -168,11 +171,9 @@ export async function merge(number: number, means: Means): Promise<string> {
         throw new No("it changes a file it may not");
       } else if (frontmatter(before) !== frontmatter(after)) {
         throw new No("it changes a skill's frontmatter");
-      } else {
-        const known = new Set(commands(before));
-        if (commands(after).some((line) => !known.has(line))) {
-          throw new No("it adds a command that would run by itself");
-        }
+      } else if (commands(before).length || commands(after).length) {
+        // Words around a command can wake it or run it twice, so the owner edits such a file by hand.
+        throw new No("it changes a file with a command that would run by itself");
       }
     }
   };
@@ -204,18 +205,29 @@ export async function merge(number: number, means: Means): Promise<string> {
     }
   };
 
-  /** Moves main to the commit itself, so that what lands is what was signed, to the letter. */
-  const land = async ({ head }: { head: string }): Promise<void> => {
-    const move = () => call("PATCH", "/git/refs/heads/main", { sha: head, force: false });
-    try {
-      await move();
-    } catch (error) {
-      if (error instanceof No) throw error;
-      // The answer can be lost when the move wasn't.
+  /**
+   * Moves main to the commit itself, so that what lands is what was signed, to the letter. GitHub does
+   * it only if main is still at the commit the owner saw. It's asked once: after an answer that got
+   * lost, the owner may have taken the tap back.
+   */
+  const land = async ({ head, base }: { head: string; base: string }): Promise<void> => {
+    const { node_id: repositoryId } = await call<{ node_id: string }>("GET", "");
+    const main = { name: "refs/heads/main", beforeOid: base, afterOid: head, force: false };
+    const variables = { input: { repositoryId, refUpdates: [main] } };
+    const wrong = await ask("POST", `${api}/graphql`, { query: MOVE, variables })
+      .then(async (response) => {
+        const { errors } = (await response.json()) as { errors?: { message: string }[] };
+        return errors?.[0]?.message ?? (response.ok ? undefined : `status ${response.status}`);
+      })
+      .catch(String);
+    if (wrong === undefined) return;
+    console.error(`GitHub on moving main: ${wrong}`);
+    for (let looks = 0; looks < 3; looks++) {
       await sleep(pause);
       const { status } = await call<{ status: string }>("GET", `/compare/${head}...main`);
-      if (status !== "identical" && status !== "ahead") await move();
+      if (status === "identical" || status === "ahead") return;
     }
+    throw new No("GitHub didn't move main to it");
   };
 
   try {
